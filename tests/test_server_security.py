@@ -6,12 +6,19 @@ Run from the repository root:
 """
 
 import base64
+import json
+import logging
+import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
+
+from werkzeug.serving import make_server
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 
@@ -357,6 +364,190 @@ class Experiment5UnauthorizedAccess(ApiTestCase):
         for fake_id in ["conv_alice_zed", "conv_bob_alice", "1", "conv_alice_bob' OR '1'='1"]:
             self.assertEqual(
                 self.call("mallory", "GET", f"/api/conversations/{fake_id}/messages"), real)
+
+
+# ---- Experiment 6: what someone who steals the server's files can find ----
+
+# Runs in Node.js. Alice and Bob chat through the server with the real
+# CryptoClient, then every secret their clients used is printed for Python.
+CHAT_SCRIPT = """
+import { readFileSync } from "node:fs";
+const { serverUrl, clientUrl, password, wrongPassword, texts } =
+  JSON.parse(readFileSync(0, "utf8"));
+
+// Record every key as it is created or used, even ones deleted right after.
+const keys = [];
+const record = (kind, bytes) =>
+  keys.push({ kind, base64: Buffer.from(bytes).toString("base64") });
+const subtle = globalThis.crypto.subtle;
+const generateKey = subtle.generateKey.bind(subtle);
+const importKey = subtle.importKey.bind(subtle);
+subtle.generateKey = async (algorithm, ...rest) => {
+  const pair = await generateKey(algorithm, ...rest);
+  const pkcs8 = await subtle.exportKey("pkcs8", pair.privateKey);
+  record(algorithm.name + " private key", pkcs8.slice(-32)); // the key is the last 32 bytes
+  return pair;
+};
+subtle.importKey = (format, bytes, algorithm, ...rest) => {
+  const name = algorithm.name ?? algorithm;
+  if (["HKDF", "HMAC", "AES-GCM"].includes(name)) record(name + " key", bytes);
+  return importKey(format, bytes, algorithm, ...rest);
+};
+
+const { CryptoClient } = await import(clientUrl);
+
+async function call(user, method, path, body) {
+  const response = await fetch(serverUrl + path, {
+    method,
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${user?.token}` },
+    body: body && JSON.stringify(body),
+  });
+  return { status: response.status, data: await response.json() };
+}
+
+async function join(username) {
+  await call(null, "POST", "/api/register", { username, password });
+  const wrong = await call(null, "POST", "/api/login", { username, password: wrongPassword });
+  if (wrong.status !== 401) throw new Error("wrong password was not refused");
+  const { data } = await call(null, "POST", "/api/login", { username, password });
+  const user = { username, token: data.token, crypto: new CryptoClient(username), lastId: 0 };
+  user.identityPub = (await user.crypto.initIdentity()).identityPubBase64;
+  await call(user, "POST", "/api/keys/identity", { identity_pub: user.identityPub });
+  return user;
+}
+
+async function nextEvent(user) {
+  const { data } = await call(user, "GET", `/api/events?after_id=${user.lastId}`);
+  user.lastId = data.events[0].event_id;
+  return data.events[0];
+}
+
+const alice = await join("alice");
+const bob = await join("bob");
+const { data } = await call(alice, "POST", "/api/conversations", { peer_username: "bob" });
+const id = data.conversation_id;
+const path = `/api/conversations/${id}`;
+for (const [me, peer] of [[alice, "bob"], [bob, "alice"]]) {
+  const key = await call(me, "GET", `/api/users/${peer}/key`);
+  await me.crypto.verifyPeer(peer, key.data.identity_pub);
+}
+
+const step1 = await alice.crypto.startHandshake(id, "bob");
+await call(alice, "POST", path + "/handshake", step1);
+const step2 = await bob.crypto.handleHandshakeStep1(id, "alice", (await nextEvent(bob)).payload);
+await call(bob, "POST", path + "/handshake", step2);
+const step3 = await alice.crypto.handleHandshakeStep2(id, "bob", (await nextEvent(alice)).payload);
+await call(alice, "POST", path + "/handshake", step3);
+await bob.crypto.handleHandshakeStep3(id, "alice", (await nextEvent(bob)).payload);
+
+const ciphertexts = [];
+const received = [];
+for (const [i, text] of texts.entries()) {
+  const [from, to] = i % 2 ? [bob, alice] : [alice, bob];
+  const packet = await from.crypto.encryptMessage(id, to.username, text);
+  ciphertexts.push(packet.ciphertext);
+  await call(from, "POST", path + "/messages", { packet });
+  const event = await nextEvent(to);
+  received.push((await to.crypto.decryptMessage(id, from.username, event.packet)).plaintext);
+}
+
+console.log(JSON.stringify({
+  keys, received, ciphertexts,
+  tokens: [alice.token, bob.token],
+  identityPubs: [alice.identityPub, bob.identityPub],
+}));
+"""
+
+
+def encoded_forms(secret):
+    """The raw, hex and Base64 forms in which these bytes could be stored."""
+    forms = [secret, secret.hex().encode(), secret.hex().upper().encode()]
+    # Base64 text changes with the position of the bytes inside a longer value,
+    # and there are three possible positions. Characters that also depend on
+    # the neighbouring bytes are cut off.
+    for before, skip in [(0, 0), (1, 2), (2, 3)]:
+        text = base64.b64encode(bytes(before) + secret).rstrip(b"=")
+        if (before + len(secret)) % 3:
+            text = text[:-1]
+        forms.append(text[skip:])
+    return forms
+
+
+def contains(files, secret):
+    return any(form in data for data in files.values() for form in encoded_forms(secret))
+
+
+class Experiment6ServerInspection(ServerTestCase):
+    TEXTS = ["SENTINEL-one from alice", "SENTINEL-two from bob", "SENTINEL-three from alice"]
+
+    def run_real_chat(self):
+        """Chat through a real server. Return the clients' secrets and the server's files."""
+        log_path = Path(self.db_path).with_name("test.log")
+        handler = logging.FileHandler(log_path, encoding="utf-8")
+        root = logging.getLogger()
+        old_level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.INFO)
+        try:
+            with mock.patch.dict(app.app.config, DATABASE=self.db_path), \
+                    mock.patch.object(app, "login_limiter", self.limiter):
+                server = make_server("127.0.0.1", 0, app.app, threaded=True)  # 0: any free port
+                thread = threading.Thread(target=server.serve_forever)
+                thread.start()
+                try:
+                    result = subprocess.run(
+                        ["node", "--input-type=module", "-e", CHAT_SCRIPT],
+                        input=json.dumps({
+                            "serverUrl": f"http://127.0.0.1:{server.server_port}",
+                            "clientUrl": (app.CLIENT_DIR / "crypto" / "index.js").as_uri(),
+                            "password": PASSWORD, "wrongPassword": WRONG, "texts": self.TEXTS,
+                        }),
+                        capture_output=True, encoding="utf-8", timeout=60,
+                    )
+                finally:
+                    server.shutdown()
+                    thread.join()
+                    server.server_close()
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(old_level)
+            handler.close()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        files = {path.name: path.read_bytes() for path in log_path.parent.iterdir()}
+        return json.loads(result.stdout), files
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is needed to run the real client")
+    def test_stolen_files_contain_no_secrets(self):
+        chat, files = self.run_real_chat()
+        self.assertEqual(chat["received"], self.TEXTS)  # the chat really worked
+
+        # Positive control: the search must find what the server does store.
+        self.assertIn(b"POST /api/conversations/conv_alice_bob/messages", files["test.log"])
+        self.assertIn(b"login failed: user=alice", files["test.log"])
+        for public in chat["ciphertexts"] + chat["identityPubs"]:
+            self.assertTrue(contains({"db": files["test.db"]}, base64.b64decode(public)))
+
+        # All kinds of key must have been recorded, or we would be missing some.
+        self.assertEqual({key["kind"] for key in chat["keys"]}, {
+            "Ed25519 private key", "X25519 private key", "HKDF key", "HMAC key", "AES-GCM key"})
+
+        secrets = [(key["kind"], base64.b64decode(key["base64"])) for key in chat["keys"]]
+        secrets += [("message", text.encode()) for text in self.TEXTS]
+        secrets += [("password", PASSWORD.encode()), ("wrong password", WRONG.encode())]
+        for token in chat["tokens"]:
+            secrets += [("token text", token.encode()), ("token bytes", bytes.fromhex(token))]
+        for kind, secret in secrets:
+            self.assertFalse(contains(files, secret), f"{kind} found in the server's files")
+
+    def test_the_search_would_notice_a_leak(self):
+        secret = bytes(range(100, 132))
+        self.assertFalse(contains({"file": b"nothing here"}, secret))
+        for before in [b"", b"a", b"ab", b"abc"]:
+            value = before + secret + b"xyz"
+            for leak in [value, value.hex().encode(), value.hex().upper().encode(),
+                         base64.b64encode(value)]:
+                self.assertTrue(contains({"file": b'{"key": "' + leak + b'"}'}, secret), leak)
 
 
 if __name__ == "__main__":
