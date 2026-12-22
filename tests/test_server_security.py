@@ -1,9 +1,11 @@
 """Security tests for the SecureChat server.
 
 Run from the repository root:
-    python -m unittest tests/test_server_security.py -v
+    python -m unittest tests/test_server_security.py -v -b
+(-b hides the login warnings that the tests cause on purpose.)
 """
 
+import base64
 import sys
 import tempfile
 import unittest
@@ -13,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 
+import app
 import auth
 import db
 
@@ -150,6 +153,210 @@ class RateLimitTests(ServerTestCase):
             results = list(pool.map(attempt, range(20)))
         self.assertEqual(results.count("checked"), 5)
         self.assertEqual(results.count("blocked"), 15)
+
+
+class LoginLogTests(ServerTestCase):
+    def test_refused_logins_are_logged_without_secrets(self):
+        auth.register(self.conn, "alice", PASSWORD)
+        with self.assertLogs("securechat.auth", "WARNING") as logs:
+            for _ in range(5):
+                self.login(password=WRONG)
+            with self.assertRaises(auth.RateLimited):
+                self.login()
+            self.login("hunter22_typed_in_wrong_box", WRONG)
+        text = "\n".join(logs.output)
+        self.assertEqual(text.count("login failed: user=alice ip=10.0.0.1"), 5)
+        self.assertEqual(text.count("login blocked: user=alice ip=10.0.0.1"), 1)
+        self.assertIn("(unknown user)", text)
+        for secret in [PASSWORD, WRONG, "hunter22"]:
+            self.assertNotIn(secret, text)
+
+
+# ---- HTTP API ----
+
+PUBLIC_KEY = base64.b64encode(bytes(range(32))).decode()
+STEP_1 = {
+    "protocol_version": "SecureChat-v1", "algorithms": "test", "session_id": "c2Vzc2lvbg==",
+    "initiator_id": "alice", "responder_id": "bob",
+    "initiator_ek_pub": PUBLIC_KEY, "initiator_nonce": PUBLIC_KEY,
+}
+
+
+def make_packet(sender="alice", receiver="bob", conversation_id="conv_alice_bob"):
+    return {
+        "conversation_id": conversation_id, "session_id": "c2Vzc2lvbg==",
+        "sender": sender, "receiver": receiver, "dh_pub": PUBLIC_KEY,
+        "msg_num": 0, "prev_chain_len": 0,
+        "nonce": "bm9uY2Vub25jZQ==", "ciphertext": "Y2lwaGVydGV4dA==",
+    }
+
+
+class ApiTestCase(ServerTestCase):
+    """Sends requests to the app as alice, bob and mallory."""
+
+    def setUp(self):
+        super().setUp()
+        for patch in [
+            mock.patch.dict(app.app.config, DATABASE=self.db_path),
+            mock.patch.object(app, "login_limiter", self.limiter),
+        ]:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.http = app.app.test_client()
+        self.tokens = {}
+        for name in ["alice", "bob", "mallory"]:
+            account = {"username": name, "password": PASSWORD}
+            self.assertEqual(self.call(None, "POST", "/api/register", account)[0], 201)
+            self.tokens[name] = self.call(None, "POST", "/api/login", account)[1]["token"]
+
+    def call(self, user, method, path, body=None):
+        """Send a request as this user (None: logged out). Return (status, JSON)."""
+        headers = {"Authorization": f"Bearer {self.tokens[user]}"} if user else {}
+        response = self.http.open(path, method=method, json=body, headers=headers)
+        return response.status_code, response.get_json(silent=True)
+
+    def status(self, *args):
+        return self.call(*args)[0]
+
+
+class ApiTests(ApiTestCase):
+    def test_register_and_login_errors(self):
+        def register(username, password):
+            return self.status(None, "POST", "/api/register",
+                               {"username": username, "password": password})
+        self.assertEqual(register("alice", PASSWORD), 409)
+        self.assertEqual(register("a-b", PASSWORD), 400)
+        self.assertEqual(register("carol", "short"), 400)
+        self.assertEqual(self.status(None, "POST", "/api/register", ["not", "an", "object"]), 400)
+
+        wrong = {"username": "alice", "password": WRONG}
+        answers = [self.status(None, "POST", "/api/login", wrong) for _ in range(6)]
+        self.assertEqual(answers, [401] * 5 + [429])
+
+    def test_every_other_api_route_needs_a_login(self):
+        checked = 0
+        for rule in app.app.url_map.iter_rules():
+            if rule.endpoint in app.PUBLIC_ROUTES:
+                continue
+            path = rule.rule.replace("<username>", "bob").replace(
+                "<conversation_id>", "conv_alice_bob")
+            method = "POST" if "POST" in rule.methods else "GET"
+            self.assertEqual(self.status(None, method, path, {}), 401, path)
+            checked += 1
+        self.assertEqual(checked, 9)
+
+    def test_logout_ends_only_that_session(self):
+        self.assertEqual(self.call("alice", "POST", "/api/logout"), (200, {"ok": True}))
+        self.assertEqual(self.status("alice", "GET", "/api/users"), 401)
+        self.assertEqual(self.status("bob", "GET", "/api/users"), 200)
+
+    def test_public_key_directory(self):
+        self.assertEqual(self.status("bob", "POST", "/api/keys/identity",
+                                     {"identity_pub": PUBLIC_KEY}), 200)
+        for bad in ["", "not base64!", base64.b64encode(bytes(31)).decode(), None, 5]:
+            self.assertEqual(self.status("bob", "POST", "/api/keys/identity",
+                                         {"identity_pub": bad}), 400, repr(bad))
+        self.assertEqual(self.call("alice", "GET", "/api/users")[1], {"users": [
+            {"username": "bob", "identity_pub": PUBLIC_KEY},
+            {"username": "mallory", "identity_pub": None},
+        ]})
+        self.assertEqual(self.call("alice", "GET", "/api/users/bob/key"),
+                         (200, {"username": "bob", "identity_pub": PUBLIC_KEY}))
+        self.assertEqual(self.status("alice", "GET", "/api/users/nobody/key"), 404)
+
+    def test_opening_conversations(self):
+        def open_with(user, peer):
+            return self.call(user, "POST", "/api/conversations", {"peer_username": peer})
+        expected = (200, {"conversation_id": "conv_alice_bob", "participants": ["alice", "bob"]})
+        self.assertEqual(open_with("alice", "bob"), expected)
+        self.assertEqual(open_with("bob", "alice"), expected)
+        self.assertEqual(open_with("alice", "alice")[0], 400)
+        self.assertEqual(open_with("alice", "nobody")[0], 404)
+        self.assertEqual(open_with("alice", None)[0], 404)
+
+    def test_relay_delivers_to_the_receiver_in_order(self):
+        self.call("alice", "POST", "/api/conversations", {"peer_username": "bob"})
+        base = "/api/conversations/conv_alice_bob"
+        status, first = self.call("alice", "POST", base + "/handshake",
+                                  {"step": 1, "payload": STEP_1})
+        self.assertEqual(status, 201)
+        status, second = self.call("alice", "POST", base + "/messages", {"packet": make_packet()})
+        self.assertEqual(status, 201)
+
+        handshake = {"event_id": first["event_id"], "type": "handshake", "step": 1,
+                     "conversation_id": "conv_alice_bob", "from_user": "alice", "payload": STEP_1}
+        message = {"event_id": second["event_id"], "type": "message",
+                   "conversation_id": "conv_alice_bob", "from_user": "alice",
+                   "packet": make_packet()}
+        self.assertEqual(self.call("bob", "GET", "/api/events?after_id=0")[1],
+                         {"events": [handshake, message]})
+        self.assertEqual(self.call("bob", "GET", f"/api/events?after_id={first['event_id']}")[1],
+                         {"events": [message]})
+        self.assertEqual(self.call("alice", "GET", "/api/events")[1], {"events": []})
+        self.assertEqual(self.call("bob", "GET", base + "/messages")[1], {"messages": [
+            {"event_id": second["event_id"], "packet": make_packet()}]})
+        self.assertEqual(self.status("bob", "GET", "/api/events?after_id=-1"), 400)
+
+    def test_unexpected_fields_are_refused(self):
+        self.call("alice", "POST", "/api/conversations", {"peer_username": "bob"})
+        base = "/api/conversations/conv_alice_bob"
+        missing = make_packet()
+        del missing["nonce"]
+        for packet in [{**make_packet(), "plaintext": "hi"}, missing,
+                       {**make_packet(), "msg_num": "0"}, {**make_packet(), "msg_num": True}, None]:
+            self.assertEqual(self.status("alice", "POST", base + "/messages",
+                                         {"packet": packet}), 400)
+        for step, payload in [(1, {**STEP_1, "private_key": "x"}), (2, STEP_1),
+                              (4, STEP_1), (True, STEP_1), (1, None)]:
+            self.assertEqual(self.status("alice", "POST", base + "/handshake",
+                                         {"step": step, "payload": payload}), 400)
+        self.assertEqual(self.call("bob", "GET", "/api/events")[1], {"events": []})
+
+    def test_server_files_cannot_be_downloaded(self):
+        for path in ["/server/app.py", "/ui/../../server/db.py", "/crypto/..%2f..%2fserver/db.py",
+                     "/ui/..%5c..%5cserver%5cdb.py"]:
+            self.assertEqual(self.status(None, "GET", path), 404, path)
+
+
+class Experiment5UnauthorizedAccess(ApiTestCase):
+    """Mallory has an account but is not part of Alice and Bob's conversation."""
+
+    def setUp(self):
+        super().setUp()
+        self.call("alice", "POST", "/api/conversations", {"peer_username": "bob"})
+        self.call("bob", "POST", "/api/conversations", {"peer_username": "mallory"})
+        self.base = "/api/conversations/conv_alice_bob"
+        self.assertEqual(self.status("alice", "POST", self.base + "/messages",
+                                     {"packet": make_packet()}), 201)
+        self.bobs_events = self.call("bob", "GET", "/api/events")[1]
+
+    def assert_nothing_injected(self):
+        self.assertEqual(self.call("bob", "GET", "/api/events")[1], self.bobs_events)
+        self.assertEqual(self.call("alice", "GET", "/api/events")[1], {"events": []})
+
+    def test_mallory_cannot_read(self):
+        self.assertEqual(self.status("mallory", "GET", self.base + "/messages"), 403)
+        self.assertEqual(self.call("mallory", "GET", "/api/events?after_id=0")[1], {"events": []})
+
+    def test_mallory_cannot_inject(self):
+        for sender in ["alice", "bob", "mallory"]:
+            self.assertEqual(self.status("mallory", "POST", self.base + "/messages",
+                                         {"packet": make_packet(sender)}), 403, sender)
+        self.assertEqual(self.status("mallory", "POST", self.base + "/handshake",
+                                     {"step": 1, "payload": STEP_1}), 403)
+        self.assert_nothing_injected()
+
+    def test_mallory_cannot_pose_as_alice_in_her_own_conversation(self):
+        self.assertEqual(self.status(
+            "mallory", "POST", "/api/conversations/conv_bob_mallory/messages",
+            {"packet": make_packet("alice", "bob", "conv_alice_bob")}), 403)
+        self.assert_nothing_injected()
+
+    def test_changing_the_id_reveals_nothing(self):
+        real = self.call("mallory", "GET", self.base + "/messages")
+        for fake_id in ["conv_alice_zed", "conv_bob_alice", "1", "conv_alice_bob' OR '1'='1"]:
+            self.assertEqual(
+                self.call("mallory", "GET", f"/api/conversations/{fake_id}/messages"), real)
 
 
 if __name__ == "__main__":

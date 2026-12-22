@@ -1,6 +1,7 @@
 """Passwords, login sessions and login rate limiting for SecureChat."""
 
 import hashlib
+import logging
 import re
 import secrets
 import threading
@@ -10,6 +11,8 @@ from argon2 import PasswordHasher, Type
 from argon2.exceptions import VerifyMismatchError
 
 import db
+
+log = logging.getLogger("securechat.auth")
 
 SESSION_SECONDS = 8 * 60 * 60
 
@@ -120,6 +123,16 @@ def register(conn, username, password):
     return db.create_user(conn, username, password_hasher.hash(password))
 
 
+def log_refused_login(reason, user, ip):
+    """Record a refused login. Never pass a password or token to this function.
+
+    The username is logged only if the account exists, because people sometimes
+    type their password into the username box.
+    """
+    name = user["username"] if user else "(unknown user)"
+    log.warning("login %s: user=%s ip=%s", reason, name, ip)
+
+
 def login(conn, limiter, username, password, ip):
     """Return a new session token, or None if the username or password is wrong.
 
@@ -128,12 +141,17 @@ def login(conn, limiter, username, password, ip):
     if not is_valid_username(username) or not is_valid_password(password):
         return None  # registration never accepts these, so no account can match
 
-    attempt = limiter.start_attempt(username, ip)
-
     user = db.get_user(conn, username)
+    try:
+        attempt = limiter.start_attempt(username, ip)
+    except RateLimited:
+        log_refused_login("blocked", user, ip)
+        raise
+
     password_hash = user["password_hash"] if user else FAKE_HASH
     password_ok = check_password(password_hash, password)
     if user is None or not password_ok:
+        log_refused_login("failed", user, ip)
         return None
 
     limiter.forget_attempt(attempt)
