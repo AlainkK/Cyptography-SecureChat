@@ -8,7 +8,7 @@ import * as api from './api.js';
 // ==== ONE-LINE SWITCH ====================================================
 // true  = fake crypto from ./mockCrypto.js (for building/testing the UI)
 // false = Member 2's real crypto from ../crypto/index.js
-const USE_MOCK_CRYPTO = true;
+const USE_MOCK_CRYPTO = false;
 // ========================================================================
 
 const { CryptoClient } = await import(USE_MOCK_CRYPTO ? './mockCrypto.js' : '../crypto/index.js');
@@ -64,9 +64,21 @@ function peerState(name) {
       unread: 0,
       lastPacket: null, // last packet we sent in this session (for the replay demo)
       demoBusy: false, // true while a demo attack is being sent
+      waitForFirst: false, // true for the responder until the initiator's first message arrives
+      queue: Promise.resolve(), // see runInOrder
     };
   }
   return state.peers[name];
+}
+
+// Runs crypto work for one peer strictly one task at a time. The real ratchet
+// is async: two overlapping calls would use the same message number and key.
+function runInOrder(name, task) {
+  const gen = sessionGen;
+  const p = peerState(name);
+  const result = p.queue.then(() => (gen === sessionGen ? task() : undefined));
+  p.queue = result.catch(() => {}); // a failed task must not block the next one
+  return result;
 }
 
 // ------------------------------------------------------------------------
@@ -205,12 +217,15 @@ function renderPeerPanel() {
     else if (p.pendingStep1) hint = `${name} wants to start a secure session. Verify their fingerprint to accept.`;
     else if (!status.verified) hint = 'Verify their fingerprint first.';
     else if (p.handshake === 'waiting') hint = 'Waiting for the other side…';
+  } else if (p.waitForFirst) {
+    hint = `${name} started this session, so ${name} must send the first message.`;
   }
   $('handshake-hint').textContent = hint;
 
-  $('message-input').disabled = !established;
-  $('send-btn').disabled = !established || p.demoBusy;
-  $('tamper-btn').disabled = !established || p.demoBusy;
+  const canSend = established && !p.waitForFirst;
+  $('message-input').disabled = !canSend;
+  $('send-btn').disabled = !canSend || p.demoBusy;
+  $('tamper-btn').disabled = !canSend || p.demoBusy;
   $('replay-btn').disabled = !established || p.demoBusy || !p.lastPacket;
   $('export-btn').disabled = !established;
 
@@ -393,12 +408,15 @@ async function selectPeer(name) {
   render();
 }
 
-function onVerify() {
+async function onVerify() {
   const name = state.selectedPeer;
   const p = peerState(name);
-  if (!p.identityPub) return;
+  const key = p.identityPub;
+  if (!key) return;
   try {
-    state.crypto.verifyPeer(name, p.identityPub);
+    await state.crypto.verifyPeer(name, key);
+    // If a newer key arrived meanwhile, this reports the change again.
+    if (p.identityPub !== key) state.crypto.setObservedPeerKey(name, p.identityPub);
     p.keyChanged = false;
     if (p.handshake === 'failed') p.handshake = 'none';
     addChatLine(name, 'system', `You verified ${name}'s fingerprint.`);
@@ -411,15 +429,19 @@ function onVerify() {
   if (p.pendingStep1) {
     const payload = p.pendingStep1;
     p.pendingStep1 = null;
-    respondToStep1(name, payload).finally(render);
+    runInOrder(name, () => respondToStep1(name, payload)).finally(render);
   }
 }
 
 // ------------------------------------------------------------------------
 // Handshake (contract section 4) – live 3-step routing
 // ------------------------------------------------------------------------
-async function onStartHandshake() {
+function onStartHandshake() {
   const name = state.selectedPeer;
+  return runInOrder(name, () => startHandshakeWith(name));
+}
+
+async function startHandshakeWith(name) {
   const p = peerState(name);
   try {
     const conversationId = await ensureConversation(name);
@@ -466,12 +488,14 @@ async function onHandshakeEvent(name, step, payload) {
       await api.sendHandshake(p.conversationId, out.step, out.payload);
       p.handshake = 'established';
       p.lastPacket = null;
+      p.waitForFirst = false;
       addChatLine(name, 'system', 'Handshake step 2 received and checked, step 3 sent. Secure session established.');
       showInfo(`Secure session with ${name} established.`);
     } else if (step === 3) {
       await state.crypto.handleHandshakeStep3(p.conversationId, name, payload);
       p.handshake = 'established';
       p.lastPacket = null;
+      p.waitForFirst = true;
       addChatLine(name, 'system', 'Handshake step 3 received and checked. Secure session established.');
       showInfo(`Secure session with ${name} established.`);
     } else {
@@ -494,13 +518,16 @@ async function onSend(event) {
   if (!name || !text.trim()) return;
   const p = peerState(name);
   if (p.demoBusy) return;
+  input.value = ''; // cleared at once, so pressing Enter twice sends it only once
   try {
-    const packet = await state.crypto.encryptMessage(p.conversationId, name, text);
-    await api.sendMessage(p.conversationId, packet);
-    p.lastPacket = packet;
-    input.value = '';
-    addChatLine(name, 'mine', text);
+    await runInOrder(name, async () => {
+      const packet = await state.crypto.encryptMessage(p.conversationId, name, text);
+      await api.sendMessage(p.conversationId, packet);
+      p.lastPacket = packet;
+      addChatLine(name, 'mine', text);
+    });
   } catch (err) {
+    if (!input.value && state.selectedPeer === name) input.value = text;
     reportError(err, `send to ${name}`);
   }
   render();
@@ -511,6 +538,7 @@ async function onMessageEvent(name, packet) {
   const p = peerState(name);
   try {
     const { plaintext, dhRatchetStepped } = await state.crypto.decryptMessage(p.conversationId, name, packet);
+    p.waitForFirst = false;
     addChatLine(name, 'theirs', plaintext, dhRatchetStepped);
   } catch (err) {
     if (err.code) addChatLine(name, 'error', `Rejected a message from ${name} (${err.code}).`);
@@ -545,7 +573,7 @@ async function runDemo(context, attack) {
   p.demoBusy = true;
   render();
   try {
-    await attack(name, p);
+    await runInOrder(name, () => attack(name, p));
   } catch (err) {
     reportError(err, `${context} ${name}`);
   } finally {
@@ -582,7 +610,7 @@ async function onExportState() {
   const name = state.selectedPeer;
   const p = peerState(name);
   try {
-    const keyState = await state.crypto.exportStateSnapshot(name);
+    const keyState = await runInOrder(name, () => state.crypto.exportStateSnapshot(name));
     const { messages } = await api.getMessages(p.conversationId);
     const file = {
       warning: 'Contains secret keys. For the forward secrecy test only. Do not push or share.',
@@ -650,8 +678,10 @@ async function handleEvent(ev) {
   }
   const p = peerState(name);
   p.conversationId = ev.conversation_id;
-  if (ev.type === 'handshake') await onHandshakeEvent(name, ev.step, ev.payload);
-  else if (ev.type === 'message') await onMessageEvent(name, ev.packet);
+  await runInOrder(name, async () => {
+    if (ev.type === 'handshake') await onHandshakeEvent(name, ev.step, ev.payload);
+    else if (ev.type === 'message') await onMessageEvent(name, ev.packet);
+  });
 }
 
 function setConnection(ok, message) {
