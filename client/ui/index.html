@@ -80,6 +80,29 @@
             <span id="handshake-hint" class="hint"></span>
           </div>
 
+          <!-- Used in the live demo and report (assignment section 10). -->
+          <details class="demo-tools">
+            <summary>Security demo tools</summary>
+            <div class="demo-row">
+              <label for="tamper-field">Change the</label>
+              <select id="tamper-field">
+                <option value="ciphertext">ciphertext</option>
+                <option value="nonce">nonce</option>
+                <option value="prev_chain_len">header (prev_chain_len)</option>
+              </select>
+              <button id="tamper-btn" type="button" class="secondary small">Send tampered copy</button>
+              <span class="hint">Sends a changed copy first, then the real message. The other side must reject the copy and still accept the real one.</span>
+            </div>
+            <div class="demo-row">
+              <button id="replay-btn" type="button" class="secondary small">Replay last message</button>
+              <span class="hint">Sends your last packet a second time. The other side must reject it.</span>
+            </div>
+            <div class="demo-row">
+              <button id="export-btn" type="button" class="secondary small">Export key state</button>
+              <span class="hint">Downloads this tab's current keys and the recorded ciphertext, for the forward secrecy test. The file contains secret keys: never push or share it.</span>
+            </div>
+          </details>
+
           <ol id="messages" class="messages"></ol>
 
           <form id="composer" class="composer">

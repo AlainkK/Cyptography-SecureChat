@@ -224,6 +224,19 @@ input {
 .session-row { display: flex; align-items: center; gap: 12px; }
 .session-row .hint { margin: 0; }
 
+/* ---------- Security demo tools ---------- */
+.demo-tools {
+  border: 1px dashed var(--amber);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 13px;
+}
+.demo-tools summary { cursor: pointer; color: var(--amber); font-weight: 600; }
+.demo-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.demo-row button, .demo-row label { white-space: nowrap; flex-shrink: 0; }
+.demo-row select { font: inherit; padding: 3px 6px; }
+.demo-row .hint { margin: 0; }
+
 .messages {
   list-style: none;
   margin: 0;

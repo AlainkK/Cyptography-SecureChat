@@ -4,7 +4,8 @@
 // Member 2's real crypto is ready.
 //
 // WARNING: NOTHING HERE IS SECURE. Keys, signatures and MACs are random
-// bytes and "ciphertext" is just the plaintext in Base64. It only imitates
+// bytes and "ciphertext" is just the plaintext in Base64 plus an unkeyed
+// checksum, which anyone could recompute. It only imitates
 // the behaviour the UI cares about: verification, handshake steps, and
 // the ERR_* codes (key change, replay, out-of-order, tampering, ...).
 
@@ -32,6 +33,17 @@ function cryptoError(code, message) {
   const err = new Error(message);
   err.code = code;
   return err;
+}
+
+// Fake "auth tag": an unkeyed checksum over header, nonce and text, so any
+// changed field is noticed, like AES-GCM with associated data would do.
+async function fakeTag(packet, text) {
+  const header = JSON.stringify([
+    packet.conversation_id, packet.session_id, packet.sender, packet.receiver,
+    packet.dh_pub, packet.msg_num, packet.prev_chain_len, packet.nonce, toBase64(text),
+  ]);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(header));
+  return new Uint8Array(digest).slice(0, TAG_LENGTH);
 }
 
 export class CryptoClient {
@@ -210,8 +222,6 @@ export class CryptoClient {
       s.needNewDh = false;
     }
     const text = new TextEncoder().encode(plaintext);
-    const fake = new Uint8Array(text.length + TAG_LENGTH); // plaintext + 16 zero "tag" bytes
-    fake.set(text);
     const packet = {
       conversation_id: conversationId,
       session_id: s.sessionId,
@@ -221,9 +231,12 @@ export class CryptoClient {
       msg_num: s.sendNum,
       prev_chain_len: s.prevChainLen,
       nonce: randomB64(12),
-      ciphertext: toBase64(fake),
     };
     s.sendNum += 1;
+    const fake = new Uint8Array(text.length + TAG_LENGTH); // plaintext + fake tag
+    fake.set(text);
+    fake.set(await fakeTag(packet, text), text.length);
+    packet.ciphertext = toBase64(fake);
     return packet;
   }
 
@@ -255,11 +268,13 @@ export class CryptoClient {
     } catch {
       throw cryptoError('ERR_AUTH_FAILED', 'Ciphertext is not valid Base64.');
     }
+    const text = bytes.slice(0, -TAG_LENGTH);
     const tag = bytes.slice(-TAG_LENGTH);
-    if (bytes.length < TAG_LENGTH || tag.some((b) => b !== 0)) {
+    const expectedTag = await fakeTag(packet, text);
+    if (bytes.length < TAG_LENGTH || tag.some((b, i) => b !== expectedTag[i])) {
       throw cryptoError('ERR_AUTH_FAILED', 'Authentication tag check failed.');
     }
-    const plaintext = new TextDecoder().decode(bytes.slice(0, -TAG_LENGTH));
+    const plaintext = new TextDecoder().decode(text);
 
     // Commit
     if (stepped) {

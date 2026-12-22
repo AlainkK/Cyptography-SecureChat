@@ -62,6 +62,8 @@ function peerState(name) {
       pendingStep1: null, // step 1 received before we verified them
       messages: [], // { kind: 'mine'|'theirs'|'system'|'error', text, ratchet }
       unread: 0,
+      lastPacket: null, // last packet we sent in this session (for the replay demo)
+      demoBusy: false, // true while a demo attack is being sent
     };
   }
   return state.peers[name];
@@ -207,7 +209,10 @@ function renderPeerPanel() {
   $('handshake-hint').textContent = hint;
 
   $('message-input').disabled = !established;
-  $('send-btn').disabled = !established;
+  $('send-btn').disabled = !established || p.demoBusy;
+  $('tamper-btn').disabled = !established || p.demoBusy;
+  $('replay-btn').disabled = !established || p.demoBusy || !p.lastPacket;
+  $('export-btn').disabled = !established;
 
   renderMessages(p);
 }
@@ -460,11 +465,13 @@ async function onHandshakeEvent(name, step, payload) {
       const out = await state.crypto.handleHandshakeStep2(p.conversationId, name, payload);
       await api.sendHandshake(p.conversationId, out.step, out.payload);
       p.handshake = 'established';
+      p.lastPacket = null;
       addChatLine(name, 'system', 'Handshake step 2 received and checked, step 3 sent. Secure session established.');
       showInfo(`Secure session with ${name} established.`);
     } else if (step === 3) {
       await state.crypto.handleHandshakeStep3(p.conversationId, name, payload);
       p.handshake = 'established';
+      p.lastPacket = null;
       addChatLine(name, 'system', 'Handshake step 3 received and checked. Secure session established.');
       showInfo(`Secure session with ${name} established.`);
     } else {
@@ -486,9 +493,11 @@ async function onSend(event) {
   const text = input.value;
   if (!name || !text.trim()) return;
   const p = peerState(name);
+  if (p.demoBusy) return;
   try {
     const packet = await state.crypto.encryptMessage(p.conversationId, name, text);
     await api.sendMessage(p.conversationId, packet);
+    p.lastPacket = packet;
     input.value = '';
     addChatLine(name, 'mine', text);
   } catch (err) {
@@ -507,6 +516,94 @@ async function onMessageEvent(name, packet) {
     if (err.code) addChatLine(name, 'error', `Rejected a message from ${name} (${err.code}).`);
     reportError(err, `message from ${name}`);
   }
+}
+
+// ------------------------------------------------------------------------
+// Security demo tools: tampering, replay, key state export
+//
+// These act like an attacker on the network: they only change or resend
+// packets. The checks that reject them are in CryptoClient on the other side.
+// ------------------------------------------------------------------------
+
+// Flips one bit in the first byte of a Base64 value.
+function flipBit(base64) {
+  const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+  bytes[0] ^= 1;
+  return btoa(String.fromCharCode(...bytes));
+}
+
+function tamperPacket(packet, field) {
+  const changed = field === 'prev_chain_len' ? packet[field] + 1 : flipBit(packet[field]);
+  return { ...packet, [field]: changed };
+}
+
+// Runs one demo attack with sending blocked, so packets keep their order.
+async function runDemo(context, attack) {
+  const name = state.selectedPeer;
+  const p = peerState(name);
+  if (p.demoBusy) return;
+  p.demoBusy = true;
+  render();
+  try {
+    await attack(name, p);
+  } catch (err) {
+    reportError(err, `${context} ${name}`);
+  } finally {
+    p.demoBusy = false;
+    render();
+  }
+}
+
+// The changed copy goes first and the real packet second. This also shows
+// state integrity: a forged packet must not break the next valid one.
+const onTamper = () =>
+  runDemo('tamper demo with', async (name, p) => {
+    const input = $('message-input');
+    const text = input.value.trim() ? input.value : 'Tamper test message';
+    const field = $('tamper-field').value;
+    const packet = await state.crypto.encryptMessage(p.conversationId, name, text);
+    await api.sendMessage(p.conversationId, tamperPacket(packet, field));
+    addChatLine(name, 'system', `Demo: sent a copy with a changed ${field}, then the real message.`);
+    await api.sendMessage(p.conversationId, packet);
+    p.lastPacket = packet;
+    input.value = '';
+    addChatLine(name, 'mine', text);
+  });
+
+const onReplay = () =>
+  runDemo('replay demo with', async (name, p) => {
+    await api.sendMessage(p.conversationId, p.lastPacket);
+    addChatLine(name, 'system', `Demo: sent packet number ${p.lastPacket.msg_num} a second time.`);
+  });
+
+// Forward secrecy test: everything an attacker would have after stealing
+// this tab's current keys and recording all ciphertext from the server.
+async function onExportState() {
+  const name = state.selectedPeer;
+  const p = peerState(name);
+  try {
+    const keyState = await state.crypto.exportStateSnapshot(name);
+    const { messages } = await api.getMessages(p.conversationId);
+    const file = {
+      warning: 'Contains secret keys. For the forward secrecy test only. Do not push or share.',
+      exported_at: new Date().toISOString(),
+      exported_by: state.username,
+      peer: name,
+      conversation_id: p.conversationId,
+      key_state: keyState,
+      recorded_messages: messages,
+    };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(file, null, 2)], { type: 'application/json' }));
+    const link = el('a');
+    link.href = url;
+    link.download = `keystate-${state.username}-${name}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    addChatLine(name, 'system', 'Demo: exported the current key state to a file.');
+  } catch (err) {
+    reportError(err, `export key state for ${name}`);
+  }
+  render();
 }
 
 // ------------------------------------------------------------------------
@@ -583,6 +680,9 @@ $('refresh-users-btn').addEventListener('click', () =>
 $('verify-btn').addEventListener('click', onVerify);
 $('handshake-btn').addEventListener('click', onStartHandshake);
 $('composer').addEventListener('submit', onSend);
+$('tamper-btn').addEventListener('click', onTamper);
+$('replay-btn').addEventListener('click', onReplay);
+$('export-btn').addEventListener('click', onExportState);
 
 const modes = [];
 if (api.IS_MOCK_SERVER) modes.push('MOCK SERVER');
