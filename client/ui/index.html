@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SecureChat</title>
+  <!-- Absolute /ui/ paths: the server serves client/ui/* at /ui/* (contract section 1). -->
+  <link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">SecureChat</div>
+    <span id="mode-tag" class="mode-tag" hidden></span>
+    <div id="me-box" class="me-box" hidden>
+      <div>Logged in as <strong id="me-name"></strong></div>
+      <div class="me-fp">Your fingerprint: <code id="me-fp"></code></div>
+      <button id="logout-btn" type="button" class="secondary">Log out</button>
+    </div>
+  </header>
+
+  <!-- Red error banners and short info notices appear here. -->
+  <div id="banners" class="banners" aria-live="assertive"></div>
+
+  <main>
+    <!-- ===== Register / Login ===== -->
+    <section id="auth-view" class="auth-view">
+      <form id="login-form" class="card">
+        <h2>Log in</h2>
+        <label>Username <input name="username" autocomplete="username" required></label>
+        <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+        <button type="submit">Log in</button>
+      </form>
+
+      <form id="register-form" class="card">
+        <h2>Create account</h2>
+        <label>Username <input name="username" autocomplete="username" required></label>
+        <label>Password <input name="password" type="password" autocomplete="new-password" required></label>
+        <button type="submit">Register</button>
+      </form>
+
+      <p class="note">
+        Every login creates brand-new keys in this tab's memory.
+        Reloading the page or logging out erases them.
+      </p>
+    </section>
+
+    <!-- ===== Users + chat ===== -->
+    <section id="chat-view" class="chat-view" hidden>
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <h2>Users</h2>
+          <button id="refresh-users-btn" type="button" class="secondary small">Refresh</button>
+        </div>
+        <ul id="user-list" class="user-list"></ul>
+        <div id="connection" class="connection"></div>
+      </aside>
+
+      <section class="conversation">
+        <div id="no-peer" class="empty">Pick a user on the left to start.</div>
+
+        <div id="peer-panel" class="peer-panel" hidden>
+          <div class="peer-head">
+            <h2 id="peer-name"></h2>
+            <span id="peer-badge" class="badge"></span>
+            <span id="session-status" class="session-status"></span>
+          </div>
+
+          <div class="fingerprint-box">
+            <div class="label">Their identity key fingerprint (SHA-256):</div>
+            <code id="peer-fp" class="fingerprint"></code>
+            <p class="hint">
+              Compare this with the fingerprint shown on the other person's screen
+              (in person or by phone). Click Verify only if every character matches.
+            </p>
+            <button id="verify-btn" type="button">Verify</button>
+          </div>
+
+          <div class="session-row">
+            <button id="handshake-btn" type="button">Start secure session</button>
+            <span id="handshake-hint" class="hint"></span>
+          </div>
+
+          <ol id="messages" class="messages"></ol>
+
+          <form id="composer" class="composer">
+            <input id="message-input" placeholder="Type a message" autocomplete="off" maxlength="4000">
+            <button id="send-btn" type="submit">Send</button>
+          </form>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script type="module" src="/ui/app.js"></script>
+</body>
+</html>
