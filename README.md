@@ -26,8 +26,8 @@ Setup & Running the Application
  Backend Server 
 Do:----------------------------------
 
- Web Interface & Usage 
-Our interfce consists of plain HTML, CSS and JavaScript, so there is nothing to install. The server can be delivered at  http://localhost:8000.
+### Web Interface & Usage 
+Our interfce consists of plain HTML, CSS and JavaScript, so there is nothing to install. The server delivers it at  http://localhost:8000.
 
 To try it on 1 computer, open it using 2 tabs on your browser. 
 
@@ -41,7 +41,7 @@ To try it on 1 computer, open it using 2 tabs on your browser.
 
 Reloading the tab or logging out erases its keys and messages. After the next login that user has a new identity key which is completely different from the older one, the other party gets a warning. `ERR_IDENTITY_KEY_CHANGED` shows in red and both users must verify again. 
 
-**Security demo tools** that are inside an open chat shows attacks live:
+**Security demo tools**,inside an open chat, show attacks live:
 
 | Button | What it does | What the other tab shows |
 | --- | --- | --- |
