@@ -37,7 +37,7 @@ To try it on 1 computer, open it using 2 tabs on your browser.
 
 **3.Start the session** In Alice's chat, click **Start secure session**. After a few seconds, both tabs show "Secure session established".
 
-**4.Chat. The user that started the session has to send the first message themselves. After that, both can send messages. "DH ratchet step" under a message means that it brought new ratchet keys.
+**4.Chat.** The user that started the session has to send the first message themselves. After that, both can send messages. "DH ratchet step" under a message means that it brought new ratchet keys.
 
 Reloading the tab or logging out erases its keys and messages. After the next login that user has a new identity key which is completely different from the older one, the other party gets a warning. `ERR_IDENTITY_KEY_CHANGED` shows in red and both users must verify again. 
 
