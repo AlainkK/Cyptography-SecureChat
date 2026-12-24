@@ -27,7 +27,27 @@ Setup & Running the Application
 Do:----------------------------------
 
  Web Interface & Usage 
-Do:------------------------------
+Our interfce consists of plain HTML, CSS and JavaScript, so there is nothing to install. The server can be delivered at  http://localhost:8000.
+
+To try it on 1 computer, open it using 2 tabs on your browser. 
+
+**1.Register and log in.** Create `alice` in 1 and `bob` in the other, then log in as each. To create usernames use lowercase letters, digits and `_`. Passwords need at least 8 characters.
+
+**2.Verify each other.** In each tab, you need to click the other user in the list. Compare the fingerprint shown there with "Your fingerprint" at the top of the other tab. Then click **Verify** only if they match. The badge changes from *Unverified* to *Verified* instantly. 
+
+**3.Start the session** In Alice's chat, click **Start secure session**. After a few seconds, both tabs show "Secure session established".
+
+**4.Chat. The user that started the session has to send the first message themselves. After that, both can send messages. "DH ratchet step" under a message means that it brought new ratchet keys.
+
+Reloading the tab or logging out erases its keys and messages. After the next login that user has a new identity key which is completely different from the older one, the other party gets a warning. `ERR_IDENTITY_KEY_CHANGED` shows in red and both users must verify again. 
+
+**Security demo tools** that are inside an open chat shows attacks live:
+
+| Button | What it does | What the other tab shows |
+| --- | --- | --- |
+| Send tampered copy | Sends a changed packet, then the real one | ERR_AUTH_FAILED, then the real message |
+| Replay last message | Sends the last packet again | ERR_REPLAY |
+| Export key state | Downloads this tab's current keys (secret, never share) | Nothing |
 
 ---
 
