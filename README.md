@@ -24,7 +24,31 @@ securechat/
 Setup & Running the Application
 
  Backend Server 
-Do:----------------------------------
+The server is written in Python in Flask framework and uses SQLite for database management. The python version is >= 3.11.
+
+Run these commands from the repository root to setup:
+
+```
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r server/requirements.txt
+python server/app.py
+```
+
+On Linux or macOS, use `source .venv/bin/activate` for the second line. Finally, server is open on http://localhost:8000. Press Ctrl+C on command line to stop the server.
+
+- **`app.py`**: API routes, login and membership checks, and serving the client files.
+- **`auth.py`**: Password hashing, login sessions and rate limiting.
+- **`db.py`**: SQLite tables and queries.
+
+| Protection | How it works |
+| --- | --- |
+| Passwords | Argon2id (`argon2-cffi`): time cost 3, 64 MiB memory, parallelism 1, 32-byte hash, random 16-byte salt per password |
+| Sessions | Random 256-bit token, stored only as a SHA-256 hash. It ends at logout or after 8 hours |
+| Login limits | Per 60 seconds: 5 failed logins per username and IP address, 20 per username |
+| Authorization | The user is always taken from the session token. Only the two participants can use a conversation |
+
+The server creates `server/securechat.db` and `server/securechat.log`. They contain no message plaintext, passwords or client private keys. The server can still see the metadata.
 
 ### Web Interface & Usage 
 Our interfce consists of plain HTML, CSS and JavaScript, so there is nothing to install. The server delivers it at  http://localhost:8000.
@@ -90,4 +114,16 @@ You can run all 6 automated crypto security experiments in any of these ways:
 | **8. Forward secrecy** | Can a current ratchet state cause decryption of previous ciphertexts whose keys are discarded? |
 
  2. Server Security Experiments (Experiments 5 & 6)
-Do:------------------
+
+Install the server requirements first (see Backend Server). Experiment 6 also needs Node.js, because it runs the real client code. We tested with Node.js 22.
+
+```
+python -m unittest tests/test_server_security.py -v -b
+```
+
+Expected result: `Ran 30 tests` followed by `OK`. The other tests cover passwords, sessions, rate limiting and the API.
+
+| Experiment | What we do | Expected and observed | Security control |
+| :--- | :--- | :--- | :--- |
+| **5. Unauthorized access** | A third user, Mallory, tries to read and send messages in Alice and Bob's conversation, pose as Alice, and guess conversation IDs | Every attempt gets `403 Forbidden`, and nothing is delivered | Membership check on every conversation request, and the packet's sender must match the session token |
+| **6. Server inspection** | Alice and Bob chat with the real client. We then search the database and log for messages, passwords, tokens and every key used | No secrets are found. The ciphertext and public keys are found, which shows that the search works | Encryption happens only in the client, and the server refuses unexpected fields |
