@@ -190,10 +190,10 @@ export class DoubleRatchetSession {
       );
     }
 
-    const { messageKey, nextChainKey } = await kdfChain(this.sendChainKey);
-    const msgNum = this.sendNum;
+    const { messageKey, nextChainKey } = await kdfChain(this.sendChainKey);//get single use msg key, next chain key 
+    const msgNum = this.sendNum;  
     const prevChainLen = this.prevChainLen;
-    const dhPubBytes = this.dhSelf.publicKeyBytes;
+    const dhPubBytes = this.dhSelf.publicKeyBytes;//get necessary information.
 
     const adBytes = buildAssociatedData({
       conversationId: this.conversationId,
@@ -214,7 +214,7 @@ export class DoubleRatchetSession {
 
       // Commit sending chain update & zeroize obsolete sending chain key
       const oldSendChain = this.sendChainKey;
-      this.sendChainKey = nextChainKey;
+      this.sendChainKey = nextChainKey;//advance state
       this.sendNum += 1;
       zeroize(oldSendChain);
 

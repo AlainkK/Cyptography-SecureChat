@@ -380,7 +380,7 @@ export async function runAllExperiments() {
         );
       }
 
-      return "Compromised current ratchet snapshot (root/send/recv/DH keys) failed to decrypt earlier recorded ciphertext.";
+      return "Compromised current ratchet snapshot (root/send/recv) failed to decrypt earlier recorded ciphertext.";
     }
   );
 

@@ -21,7 +21,7 @@ import {
 } from "./transcript.js";
 import { DoubleRatchetSession } from "./ratchet.js";
 
-export class CryptoClient {
+  export class CryptoClient {
   constructor(username) {
     if (!username || typeof username !== "string") {
       throw new Error("CryptoClient requires a non-empty username");
